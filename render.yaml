@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: industrial-evidence-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: AGENTARTS_API_KEY
+        sync: false
+      - key: DEMO_ACCESS_CODE
+        sync: false
+      - key: AGENTARTS_API_URL
+        value: https://defaultgw-ha2tmmrymq.cn-southwest-2.huaweicloud-agentarts.com/runtimes/agent-arts-8043821b08934cc9a0e7c84b1439395d/invocations
+      - key: ANOMALYDINO_MCP_URL
+        value: https://maxianglin-anomalydino-mcp.hf.space/gradio_api/mcp/
