@@ -306,12 +306,17 @@ def inspect_image(filepath: str, category: str = '', case_id: str = '', client: 
 
 
 def _candidate_records(value: Any, depth: int = 0) -> list[dict]:
-    if depth > 6:
+    """Walk both node results and Huawei's final workflow output envelope."""
+    if depth > 9:
         return []
-    output = []
+    output: list[dict] = []
     if isinstance(value, dict):
         output.append(value)
-        for key in ('outputs', 'output', 'result', 'data', 'response', 'answer', 'body', 'event'):
+        for key in (
+            'outputs', 'output', 'result', 'data', 'response', 'answer',
+            'body', 'user_fields', 'userFields', 'responseContent',
+            'response_content',
+        ):
             if key in value:
                 output.extend(_candidate_records(value[key], depth + 1))
     elif isinstance(value, list):
@@ -324,60 +329,182 @@ def _candidate_records(value: Any, depth: int = 0) -> list[dict]:
     return output
 
 
-def normalize_agentarts_response(response_content: Any) -> dict:
-    """Extract real arbitration outputs from AgentArts JSON or SSE events.
+def _response_content_text(value: Any, depth: int = 0) -> str:
+    """Extract user-facing text from responseContent, including list/dict variants."""
+    if depth > 6 or value is None:
+        return ''
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(('{', '[')):
+            parsed = _json_or_text(stripped)
+            if not isinstance(parsed, str):
+                extracted = _response_content_text(parsed, depth + 1)
+                if extracted:
+                    return extracted
+        return stripped
+    if isinstance(value, list):
+        parts = [_response_content_text(item, depth + 1) for item in value]
+        return '\n'.join(part for part in parts if part)
+    if isinstance(value, dict):
+        for key in ('verdict_text', 'responseContent', 'response_content',
+                    'text', 'content', 'summary', 'answer', 'message'):
+            if key in value:
+                extracted = _response_content_text(value[key], depth + 1)
+                if extracted:
+                    return extracted
+    return ''
 
-    Never fabricate confidence, reasons, or verdict when absent.
+
+def _workflow_event_error(events: list[Any]) -> str:
+    """An HTTP 200 response may contain an SSE workflow error event."""
+    for entry in events:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get('event') or '')
+        data = entry.get('data')
+        if not isinstance(data, dict):
+            data = {}
+        if name in ('error', 'exception'):
+            reason = (data.get('error_reason') or data.get('error_message')
+                      or data.get('error_msg') or data.get('message')
+                      or entry.get('message') or '工作流执行异常')
+            node_name = str(data.get('node_name') or data.get('node_id') or '')
+            code = str(data.get('error_code') or data.get('code') or '')
+            return 'AgentArts 工作流报错' + (f'（{node_name}）' if node_name else '') + ': ' + str(reason)[:240] + (f' [{code}]' if code else '')
+        if name == 'workflow_finished':
+            status = data.get('status') or {}
+            if isinstance(status, dict):
+                desc = str(status.get('desc') or '').lower()
+                code = status.get('code')
+                failed = desc in ('failed', 'error', 'failure') or code == 2
+                waiting = desc in ('waiting', 'blocked')
+                if failed or waiting:
+                    reason = (data.get('error_message') or data.get('error_msg')
+                              or data.get('error_reason') or desc or 'unknown')
+                    label = '执行暂停、等待输入' if waiting else '执行失败'
+                    return f'AgentArts 工作流{label}：{str(reason)[:240]}'
+    return ''
+
+
+def normalize_agentarts_response(response_content: Any) -> dict:
+    """Extract *real* Huawei AgentArts response fields from JSON or SSE.
+
+    Huawei's workflow_finished event places the final answer at:
+        data.outputs.responseContent
+    and custom End-node fields at:
+        data.outputs.user_fields
+    Do not confuse an HTTP 200 with successful workflow execution.
     """
     if isinstance(response_content, str):
-        events = _parse_sse(response_content) if response_content.lstrip().startswith(('data:', 'event:')) else [_json_or_text(response_content)]
+        events = (_parse_sse(response_content)
+                  if response_content.lstrip().startswith(('data:', 'event:'))
+                  else [_json_or_text(response_content)])
     elif isinstance(response_content, list):
         events = response_content
     else:
         events = [response_content]
+
+    problem = _workflow_event_error(events)
+    if problem:
+        raise IntegrationError(problem)
+
     candidates = _candidate_records(events)
-    # Structured output is most authoritative when exposed by an End node.
-    structured = {}
+    structured: dict[str, Any] = {}
+    # User-supplied fields may come from End-node outputs or from
+    # workflow_finished.data.outputs.user_fields; later records win.
     for rec in candidates:
-        if any(k in rec for k in ('verdict_text', 'evidence_bundle', 'verdict', 'confidence', 'reasons')):
-            structured.update({k: rec[k] for k in ('verdict_text', 'evidence_bundle', 'verdict', 'confidence', 'reasons', 'heatmap_url', 'mask_url') if k in rec and rec[k] is not None})
-    texts = []
-    for rec in candidates:
-        t = rec.get('text') or rec.get('response_content')
-        if isinstance(t, str) and t.strip():
-            texts.append((t.strip(), str(rec.get('node_name', '') or '')))
-    report = str(structured.get('verdict_text') or '').strip()
+        if any(k in rec for k in (
+            'verdict_text', 'evidence_bundle', 'verdict', 'confidence', 'reasons'
+        )):
+            structured.update({
+                k: rec[k]
+                for k in ('verdict_text', 'evidence_bundle', 'verdict',
+                          'confidence', 'reasons', 'heatmap_url', 'mask_url')
+                if k in rec and rec[k] is not None
+            })
+
+    finished_reports: list[str] = []
+    for event in events:
+        if not isinstance(event, dict) or event.get('event') != 'workflow_finished':
+            continue
+        data = event.get('data') or {}
+        outputs = data.get('outputs') if isinstance(data, dict) else {}
+        if isinstance(outputs, dict):
+            txt = _response_content_text(
+                outputs.get('responseContent') or outputs.get('response_content')
+            )
+            if txt:
+                finished_reports.append(txt)
+
+    # Non-streaming output is also possible.
+    if not finished_reports and isinstance(response_content, dict):
+        txt = _response_content_text(
+            response_content.get('responseContent') or response_content.get('response_content')
+        )
+        if txt:
+            finished_reports.append(txt)
+
+    messages: list[tuple[str, str, bool]] = []
+    for event in events:
+        if not isinstance(event, dict) or event.get('event') not in ('message', None):
+            continue
+        data = event.get('data', event)
+        if not isinstance(data, dict):
+            continue
+        # A completed message's summary is more reliable than an individual chunk.
+        text = data.get('summary') if data.get('is_finished') else None
+        if not text:
+            text = data.get('text') or data.get('response_content') or data.get('responseContent')
+        if isinstance(text, str) and text.strip():
+            messages.append((text.strip(), str(data.get('node_name') or ''),
+                             bool(data.get('is_finished'))))
+
+    report = _response_content_text(structured.get('verdict_text'))
+    if not report and finished_reports:
+        report = finished_reports[-1]
     if not report:
-        # Strong preference for final visible report vs incidental node progress messages.
-        preferred = [t for t, name in texts if '裁定' in name or '仲裁结果' in name or '检测可信度裁定' in t or '【域外告警】' in t]
+        preferred = [t for t, name, _ in messages
+                     if ('最终裁定' in name or '仲裁结果' in name
+                         or '检测可信度裁定' in t or '【域外告警】' in t)]
         if not preferred:
-            preferred = [t for t, _ in texts if '结论' in t or '【检测正常】' in t]
+            preferred = [t for t, _, _ in messages
+                         if '结论' in t or '【检测正常】' in t]
         report = preferred[-1] if preferred else ''
+
     verdict = str(structured.get('verdict') or '').strip()
     if verdict not in ('confirm_alarm', 'false_positive', 'downgrade_watch'):
         verdict = ''
-        match = re.search(r'(?<![a-z_])(confirm_alarm|false_positive|downgrade_watch)(?![a-z_])', report)
+        match = re.search(
+            r'(?<![a-z_])(confirm_alarm|false_positive|downgrade_watch)(?![a-z_])',
+            report,
+        )
         if match:
             verdict = match.group(1)
-        elif '确认报警' in report: verdict = 'confirm_alarm'
-        elif '判定误报' in report: verdict = 'false_positive'
-        elif '降级观察' in report: verdict = 'downgrade_watch'
+        elif '确认报警' in report:
+            verdict = 'confirm_alarm'
+        elif '判定误报' in report:
+            verdict = 'false_positive'
+        elif '降级观察' in report:
+            verdict = 'downgrade_watch'
+
     confidence = structured.get('confidence')
     try:
         confidence = float(confidence) if confidence not in (None, '') else None
-        if confidence is not None and not 0 <= confidence <= 1: confidence = None
+        if confidence is not None and not 0 <= confidence <= 1:
+            confidence = None
     except (TypeError, ValueError):
         confidence = None
     evidence = structured.get('evidence_bundle')
     if isinstance(evidence, str):
         evidence = _json_or_text(evidence)
+
     return {
         'report': report,
         'verdict': verdict,
         'confidence': confidence,
         'reasons': str(structured.get('reasons') or ''),
         'evidence_bundle': evidence if isinstance(evidence, dict) else None,
-        'message_count': len(texts),
+        'message_count': len(messages),
         'complete': bool(report),
     }
 
@@ -428,7 +555,7 @@ def call_agentarts(detection: dict, defect_desc: str = '', case_id: str = '', *,
         raise IntegrationError(f'AgentArts HTTP {response.status_code}：{_safe_err(response)}')
     result = normalize_agentarts_response(_http_payload(response))
     if not result['complete']:
-        raise IntegrationError('AgentArts 返回 HTTP 200，但未找到完整裁定报告；请查看运行时调用日志确认输出。')
+        raise IntegrationError('AgentArts 返回 HTTP 200，但未找到裁定报告。可能是工作流结束节点未输出 responseContent；请在 AgentArts 运行时调用链中核查结束节点和消息节点。')
     return result
 
 
