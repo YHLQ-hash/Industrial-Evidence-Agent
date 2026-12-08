@@ -1,205 +1,275 @@
-"""Hugging Face Gradio front end for user's real AnomalyDINO + AgentArts agent."""
+"""Industrial Evidence Agent: public-facing Gradio UI backed by real external APIs.
+
+The image-classification button calls AnomalyDINO inspect with an empty category.
+No model outputs, labels, heatmaps or arbitration results are fabricated.
+"""
 from __future__ import annotations
 
-import json
+import hashlib
 import os
+import re
 from pathlib import Path
 
 import gradio as gr
+from PIL import Image, ImageOps
 
 from services import (
-    AGENTARTS_API_URL, MCP_URL, IntegrationError, call_agentarts,
-    fetch_remote_image, inspect_image, inspect_summary, list_categories, valid_case_id,
+    IntegrationError,
+    call_agentarts,
+    fetch_remote_image,
+    inspect_image,
+    inspect_summary,
+    valid_case_id,
 )
 
-THEME_CSS = """
-.gradio-container {max-width: 1420px !important; margin: auto !important;}
-#masthead {background: linear-gradient(112deg,#101f37,#18364b); padding:27px 30px;
-    border-radius:14px; color:white; margin: 6px 0 19px 0;}
-#masthead h1 {color:white !important;font-size:27px;margin:0 0 8px 0;line-height:1.25;}
-#masthead p {color:#c0d2de;margin:0;font-size:14px;line-height:1.75;}
-#masthead .tag {font-size:12px;color:#bdeade;border:1px solid #3a7180;display:inline-block;
-    border-radius:100px;padding:4px 11px;margin-bottom:11px;letter-spacing:.07em;}
-#verdict-panel {border:1px solid var(--border-color-primary);border-radius:12px;padding:15px 18px;}
-#step-hint {font-size:12px;color:var(--body-text-color-subdued);margin:7px 0 12px;}
-#run-btn {font-weight:700;}
-#photo-triptych img {object-fit:contain !important;}
-footer {display:none !important;}
+STYLE = """
+.gradio-container {max-width: 1320px !important; margin: 0 auto !important;}
+#hero {background:linear-gradient(118deg,#12233a,#133f4a);border-radius:18px;
+       padding:25px 30px;margin:10px 0 22px;color:#fff;}
+#hero h1 {color:#fff!important;margin:0 0 7px;font-size:clamp(22px,2.5vw,30px);letter-spacing:.015em;}
+#hero p {color:#d0e3ea;margin:0;line-height:1.75;font-size:14px;}
+#hero .eyebrow {font-size:11px;color:#94efe0;letter-spacing:.14em;margin-bottom:9px;font-weight:700;}
+#main-input,#main-report {border:1px solid var(--border-color-primary);border-radius:15px;padding:16px 18px;}
+#report-content {border:1px solid var(--border-color-primary);border-radius:12px;
+                 padding:16px 19px;min-height:290px;}
+#detect-btn {font-weight:700!important;}
+#visual-evidence img {object-fit:contain!important;}
+#small-note {color:var(--body-text-color-subdued);font-size:12px;}
+footer {display:none!important;}
 """
 
-BANNER = '''<div id="masthead">
-  <div class="tag">AGENTARTS  ·  INDUSTRIAL QUALITY INTELLIGENCE</div>
-  <h1>Industrial Evidence Agent <span style="font-weight:400;color:#add6d8">| 工业异常证据仲裁</span></h1>
-  <p>AnomalyDINO 视觉检测 · 工业知识库取证 · 成像工况反证 · 三态证据仲裁<br>
-  面向工业质量检测的可解释辅助分析系统。检测结果与仲裁结论均来自实际接口，不使用模拟输出。</p>
-</div>'''
+HEADER = """<section id=\"hero\">
+  <div class=\"eyebrow\">AGENTARTS · INDUSTRIAL INTELLIGENCE</div>
+  <h1>Industrial Evidence Agent · 工业异常检测与证据仲裁</h1>
+  <p>AnomalyDINO 视觉检测　/　工业知识库取证　/　成像工况反证　/　三态仲裁</p>
+</section>"""
+
+VALID_VERDICT_LABELS = {
+    'confirm_alarm': '确认报警',
+    'false_positive': '判定误报',
+    'downgrade_watch': '降级观察',
+}
 
 
-def refresh_categories():
+def _check_access(code: str) -> None:
+    expected = os.environ.get('DEMO_ACCESS_CODE', '')
+    if expected and (code or '') != expected:
+        raise IntegrationError('访问口令不正确，未调用检测服务。')
+
+
+def _fingerprint(filepath: str) -> str:
+    """Track actual file bytes so a new upload never reuses another picture's result."""
+    h = hashlib.sha256()
+    with Path(filepath).open('rb') as src:
+        for chunk in iter(lambda: src.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def image_preview(filepath: str | None) -> Image.Image | None:
+    """A PIL image, not a temporary filepath, fixes broken output in Render."""
+    if not filepath:
+        return None
+    with Image.open(filepath) as raw:
+        picture = ImageOps.exif_transpose(raw).convert('RGB')
+        picture.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+        return picture.copy()
+
+
+def reset_on_image_change(filepath):
     try:
-        names, raw = list_categories()
-        choices = ['自动识别'] + names
-        if not names:
-            return gr.update(choices=choices, value='自动识别'), 'MCP 已响应，但未识别到类别列表结构，请查看原始响应。', raw
-        return gr.update(choices=choices, value='自动识别'), f'已从 AnomalyDINO MCP 读取 **{len(names)}** 个类别。', raw
+        preview = image_preview(filepath)
+        note = '图片已上传，可以识别类别或直接开始检测。' if preview else '请选择待检测图片。'
+        return (preview, '', {}, gr.update(value='自动识别'),
+                None, None, '—', '—', '—', '上传图片后开始检测。', note)
     except Exception as exc:
-        return gr.update(), f'类别读取失败：{exc}', {'error': str(exc)}
+        return (None, '', {}, gr.update(value='自动识别'),
+                None, None, '—', '—', '—', '无法预览所上传的图片。', f'原图读取失败：{exc}')
 
 
-def process(image_path, category, case_id, desc, access_code, use_arbitration, progress=gr.Progress()):
-    """Yield the actual detection first, then update it with real AgentArts verdict."""
-    empty = (None, None, '—', '—', '—', '', {}, {}, '')
-    if not image_path:
-        yield (*empty[:5], '请先上传待检测图片。', *empty[6:])
-        return
-    required_code = os.getenv('DEMO_ACCESS_CODE', '')
-    if required_code and access_code != required_code:
-        yield (*empty[:5], '访问口令不正确，未调用任何外部服务。', *empty[6:])
+def _cache_lookup(filepath: str, selected: str, cache: dict | None):
+    """Reuse actual prior automatic inspection only for the exact same image/category."""
+    if not isinstance(cache, dict) or not isinstance(cache.get('record'), dict):
+        return None
+    if cache.get('sha256') != _fingerprint(filepath):
+        return None
+    record = cache['record']
+    requested = '' if selected in ('', '自动识别', None) else str(selected).strip()
+    if requested and requested != str(record.get('category') or ''):
+        return None
+    if not record.get('success'):
+        return None
+    return record
+
+
+def recognize_image(filepath, access_code, cached):
+    """Infer THIS uploaded photo's category via MCP inspect(category='')."""
+    if not filepath:
+        return '请先上传图片', gr.update(), cached or {}, '请先上传图片，然后识别类别。'
+    try:
+        _check_access(access_code)
+        rec = _cache_lookup(filepath, '', cached)
+        if rec is None:
+            rec = inspect_image(str(filepath), '', valid_case_id(''))
+        if not rec.get('success'):
+            reason = str(rec.get('reason') or 'unknown')
+            return '未识别到支持的类别', gr.update(), {}, f'无法识别当前图片：{reason}'
+        name = str(rec.get('category') or '').strip()
+        if not name:
+            return '未返回产品类别', gr.update(), {}, '检测接口未返回 category，无法确认产品类别。'
+        next_cache = {'sha256': _fingerprint(filepath), 'record': rec}
+        return name, gr.update(value=name), next_cache, f'已识别当前图片的产品类别：**{name}**'
+    except Exception as exc:
+        return '识别失败', gr.update(), {}, f'类别识别失败：{exc}'
+
+
+def _display_report(report: str) -> str:
+    # Report is supplied by the real workflow. The UI has dedicated heatmap/mask cards.
+    # Avoid duplicate embedded image links; preserve the original text and evidence list.
+    output = re.sub(r'!\[[^\]]*\]\(https?://[^\s)]*\)', '', report or '')
+    return output.strip() or '仲裁接口未返回可显示的中文裁定报告。'
+
+
+def run_detection(filepath, category, access_code, cache, progress=gr.Progress()):
+    """Yield image evidence first; then update with actual AgentArts response."""
+    blank = (None, None, '—', '—', '—', '请上传图片后开始检测。', '等待检测。', cache or {}, '')
+    if not filepath:
+        yield (*blank[:5], '请先上传待检测工业图片。', '未上传图片。', *blank[7:])
         return
     try:
-        case = valid_case_id(case_id)
+        _check_access(access_code)
     except IntegrationError as exc:
-        yield (*empty[:5], str(exc), *empty[6:])
+        yield (*blank[:5], str(exc), str(exc), *blank[7:])
         return
 
-    selected_cat = '' if category in (None, '', '自动识别') else str(category)
-    progress(0.05, desc='准备图片与 MCP 请求')
+    selected = '' if category in ('自动识别', '', None) else str(category).strip()
+    progress(0.05, desc='检测工业图片')
+    record = None
     try:
-        rec = inspect_image(str(image_path), selected_cat, case)
+        record = _cache_lookup(filepath, selected, cache)
+        if record is None:
+            record = inspect_image(str(filepath), selected, valid_case_id(''))
+        else:
+            progress(0.28, desc='复用当前图片的实际检测结果')
     except Exception as exc:
-        yield (None, None, '检测服务异常', '—', '—', '', {}, {'mcp_error': str(exc)},
-               f'AnomalyDINO MCP 调用失败：{exc}')
+        yield (None, None, '—', '—', '检测失败',
+               '### 图像检测暂不可用\n\n' + str(exc), 'AnomalyDINO MCP 调用失败。', {}, '')
         return
 
-    summary = inspect_summary(rec)
-    heatmap = fetch_remote_image(str(rec.get('heatmap_url') or ''))
-    mask = fetch_remote_image(str(rec.get('mask_url') or ''))
-    score_str = f'{summary["score"]:.4f}' if summary['score'] is not None else '—'
-    threshold_str = str(summary['threshold']) if summary['threshold'] is not None else '—'
-    label = '异常响应' if summary['is_anomaly'] else '未判为异常'
+    summary = inspect_summary(record)
+    category_name = str(summary.get('category') or '—')
+    score = f'{summary["score"]:.4f}' if summary.get('score') is not None else '—'
+    heatmap = fetch_remote_image(str(record.get('heatmap_url') or ''))
+    mask = fetch_remote_image(str(record.get('mask_url') or ''))
+    state = {'sha256': _fingerprint(filepath), 'record': record} if summary['success'] else {}
+    name_field = category_name if summary['success'] else ''
     if not summary['success']:
-        label = '检测失败 / 域外'
-    progress(0.48, desc='检测结果已返回')
-    status = (f'**图像检测完成** · case_id: `{case}` · 结果：{label} · '
-              f'类别：`{summary["category"]}` · 异常阈值：{threshold_str}')
-    if rec.get('heatmap_url') and heatmap is None:
-        status += '\n\n热力图 URL 已收到，但图片未能从 MCP 服务下载；可在「接口诊断」中查看 URL。'
-    if rec.get('mask_url') and mask is None:
-        status += '\n\n掩码 URL 已收到，但图片未能从 MCP 服务下载。'
-    if not summary['success']:
-        message = ('### 域外或检测失败\n\n'
-                   f'检测服务返回：`{summary["reason"] or "unknown"}`。'
-                   '当前类别没有有效检测记录，建议人工复核。')
-        yield (heatmap, mask, summary['category'], score_str, label,
-               message, rec, {'stage': 'detection', 'case_id': case}, status)
-        return
-    if summary['is_anomaly'] is False and summary['score'] is not None and summary['score'] < 0.4:
-        message = ('### 检测正常（快速分流）\n\n'
-                   f'异常分数 **{score_str}** 小于正常早退阈值 **0.4**，'
-                   '并且检测服务返回 `is_anomaly=false`。按照参赛主工作流设计，本次不进入完整仲裁。'
-                   '\n\n此结论仅供辅助质检使用。')
-        yield (heatmap, mask, summary['category'], score_str, '检测正常',
-               message, rec, {'stage': 'normal_short_circuit', 'case_id': case}, status)
+        reason = str(summary.get('reason') or 'unknown')
+        yield (heatmap, mask, category_name, score, '无法判定',
+               f'### 当前图片无法检测\n\n检测服务返回：`{reason}`。',
+               '类别可能未建参考库，建议人工复检。', {}, name_field)
         return
 
-    # First expose real detection, then run the separate arbitration service.
-    interim = '### 正在获取仲裁结果\n\n已获得真实检测记录与可视化证据，正在向 AgentArts 发送案卷。'
-    yield (heatmap, mask, summary['category'], score_str, label,
-           interim, rec, {'stage': 'detection_complete', 'case_id': case}, status)
-    if not use_arbitration:
-        yield (heatmap, mask, summary['category'], score_str, '仅检测',
-               '### 仅展示检测结果\n\n已按选择跳过 AgentArts 仲裁，不会伪造三态结论。',
-               rec, {'stage': 'arbitration_disabled', 'case_id': case}, status)
+    visual_note = ''
+    if record.get('heatmap_url') and heatmap is None:
+        visual_note = '热力图已生成，但当前网页无法读取图片地址。'
+    if record.get('mask_url') and mask is None:
+        visual_note += ' 异常掩码暂时无法读取。'
+    label = '检测到异常' if summary['is_anomaly'] else '未判为异常'
+    status = '图像检测已完成。' + (' ' + visual_note if visual_note else '')
+    progress(0.50, desc='生成检测结论')
+
+    if (not summary['is_anomaly'] and summary['score'] is not None
+            and summary['score'] < 0.4):
+        report = (f'### 检测正常\n\n异常分数：**{score}**。'
+                  '检测结果低于正常快速分流阈值 0.4，本次无需进入完整仲裁。')
+        yield (heatmap, mask, category_name, score, '检测正常', report,
+               status, state, name_field)
         return
-    progress(0.65, desc='正在调用 AgentArts 取证、反证与仲裁')
+
+    yield (heatmap, mask, category_name, score, label,
+           '### 正在生成仲裁报告\n\n已完成图像检测，正在进行知识取证、工况反证与证据仲裁。',
+           status, state, name_field)
+    progress(0.68, desc='调用华为云 AgentArts 仲裁工作流')
     try:
-        result = call_agentarts(rec, desc or '', case)
+        case_id = str(record.get('case_id') or '')
+        result = call_agentarts(record, '', case_id)
     except Exception as exc:
-        message = ('### 检测已完成，仲裁暂不可用\n\n'
-                   f'AgentArts API 调用未成功：`{str(exc)}`\n\n'
-                   '以上异常分数、热力图与掩码仍为真实 MCP 检测结果。')
-        yield (heatmap, mask, summary['category'], score_str, '仲裁未完成',
-               message, rec, {'stage': 'arbitration_failed', 'error': str(exc), 'case_id': case}, status)
+        yield (heatmap, mask, category_name, score, '仲裁未完成',
+               f'### 图像检测已完成，仲裁暂不可用\n\n{exc}',
+               status + ' AgentArts 仲裁接口调用失败。', state, name_field)
         return
-    label_map = {
-        'confirm_alarm': '确认报警',
-        'false_positive': '判定误报',
-        'downgrade_watch': '降级观察',
-    }
-    verdict = label_map.get(result['verdict'], '已返回裁定报告')
-    if result.get('confidence') is not None:
-        verdict += f' · 置信度 {result["confidence"]:.0%}'
-    diagnostic = {
-        'stage': 'arbitration_complete',
-        'case_id': case,
-        'mcp_heatmap_url': rec.get('heatmap_url', ''),
-        'mcp_mask_url': rec.get('mask_url', ''),
-        'arbitration': result,
-    }
-    progress(1, desc='检测与仲裁完成')
-    yield (heatmap, mask, summary['category'], score_str, verdict,
-           result['report'], rec, diagnostic, status + '\n\n**AgentArts 仲裁接口已返回报告。**')
+
+    verdict = VALID_VERDICT_LABELS.get(result.get('verdict'), '仲裁报告已返回')
+    confidence = result.get('confidence')
+    if confidence is not None:
+        verdict += f' · {confidence:.0%}'
+    report = _display_report(result.get('report') or '')
+    progress(1, desc='完成')
+    yield (heatmap, mask, category_name, score, verdict, report,
+           status + ' 仲裁报告已返回。', state, name_field)
 
 
-def create_demo():
-    theme = gr.themes.Soft(primary_hue='teal', neutral_hue='slate')
-    with gr.Blocks(title='Industrial Evidence Agent | 工业异常证据仲裁') as demo:
-        gr.HTML(BANNER)
-        gr.Markdown('**工作路径**　上传图像 → AnomalyDINO MCP → 检测证据 → AgentArts 取证 / 反证 → 仲裁报告', elem_id='step-hint')
+def build_app():
+    with gr.Blocks(title='Industrial Evidence Agent | 工业异常检测与证据仲裁') as page:
+        gr.HTML(HEADER)
         with gr.Row(equal_height=False):
-            with gr.Column(scale=4, min_width=340):
-                gr.Markdown('### 01 · 检测输入')
-                image = gr.Image(label='待检测工业图像', type='filepath', sources=['upload'], height=310)
-                with gr.Row():
-                    category = gr.Dropdown(label='产品类别', choices=['自动识别'], value='自动识别',
-                                           allow_custom_value=True, interactive=True, scale=3,
-                                           info='类别请从 MCP 动态读取；留空等价于自动判类')
-                    refresh = gr.Button('读取类别', variant='secondary', scale=1)
-                case_id = gr.Textbox(label='案件编号（可选）', placeholder='留空将自动生成 CASE-...', max_lines=1)
-                desc = gr.Textbox(label='异常现象补充描述（可选）', placeholder='例如：金属零件表面疑似存在细长划痕', lines=2)
-                access_code = gr.Textbox(label='演示访问口令（仅当管理员设置时填写）', type='password',
+            with gr.Column(scale=5, min_width=330, elem_id='main-input'):
+                gr.Markdown('### 01 / 上传与识别')
+                image = gr.Image(label='待检测工业图片', type='filepath', sources=['upload'],
+                                 height=300)
+                category = gr.Dropdown(label='检测产品类别', choices=['自动识别'],
+                                       value='自动识别', allow_custom_value=True,
+                                       info='可保持自动识别，也可填写已建库的英文类别。')
+                with gr.Row(equal_height=True):
+                    recognize = gr.Button('识别图片类别', variant='secondary', scale=1)
+                    recognized = gr.Textbox(label='识别结果', placeholder='点击左侧按钮识别',
+                                            interactive=False, scale=1)
+                access_code = gr.Textbox(label='访问口令', type='password',
                                          visible=bool(os.getenv('DEMO_ACCESS_CODE')))
-                use_arbitration = gr.Checkbox(label='调用华为云 AgentArts 完整仲裁', value=True)
-                run = gr.Button('开始检测与证据仲裁', variant='primary', elem_id='run-btn')
-                gr.Markdown('检测图片会发送至外部 MCP；仲裁案卷会发送至华为云。请勿上传未经授权的敏感工业图片。')
-            with gr.Column(scale=6, min_width=480):
-                gr.Markdown('### 02 · 检测与仲裁结果')
+                start = gr.Button('开始异常检测与证据仲裁', variant='primary', elem_id='detect-btn')
+                gr.Markdown('选择图片后可直接检测，也可以先单独识别产品类别。', elem_id='small-note')
+            with gr.Column(scale=7, min_width=430, elem_id='main-report'):
+                gr.Markdown('### 02 / 检测结果与仲裁报告')
                 with gr.Row():
-                    detected_category = gr.Textbox(label='识别类别', value='—', interactive=False)
+                    detected = gr.Textbox(label='产品类别', value='—', interactive=False)
                     score = gr.Textbox(label='异常分数', value='—', interactive=False)
-                    verdict = gr.Textbox(label='裁定状态', value='—', interactive=False)
-                with gr.Tabs():
-                    with gr.Tab('裁定报告'):
-                        report = gr.Markdown('上传工业图片后，真实检测结果和 AgentArts 报告将在这里显示。', elem_id='verdict-panel')
-                    with gr.Tab('检测记录 JSON'):
-                        detection_json = gr.JSON(label='AnomalyDINO 原始结构化检测结果', value={})
-                    with gr.Tab('接口诊断与证据'):
-                        diagnostic_json = gr.JSON(label='返回值 / 连接状态（无 API Key）', value={})
-                status = gr.Markdown('等待检测。')
-        gr.Markdown('### 03 · 视觉证据（保留 AnomalyDINO 输出）')
-        with gr.Row(elem_id='photo-triptych'):
-            original = gr.Image(label='原始输入图像', interactive=False, height=260)
+                    verdict = gr.Textbox(label='最终结论', value='—', interactive=False)
+                report = gr.Markdown('上传图片并点击开始检测后，报告将在这里显示。',
+                                     elem_id='report-content')
+                status = gr.Markdown('等待检测。', elem_id='small-note')
+
+        gr.Markdown('### 03 / 图像可视化')
+        with gr.Row(elem_id='visual-evidence'):
+            original = gr.Image(label='原始图片', interactive=False, height=260)
             heatmap = gr.Image(label='异常热力图', interactive=False, height=260)
             mask = gr.Image(label='异常掩码', interactive=False, height=260)
-        gr.Markdown('**说明**：正常图可按主工作流规则快速结束；对于域外类别、MCP 故障或 AgentArts 故障，页面会显示实际故障，不生成虚构裁定。此系统用于辅助检测与证据分析。')
-        with gr.Accordion('服务配置及文档', open=False):
-            gr.Markdown('''- AnomalyDINO MCP：`https://maxianglin-anomalydino-mcp.hf.space/gradio_api/mcp/`
-- AgentArts：通过服务器环境变量 `AGENTARTS_API_URL` 与 Secret `AGENTARTS_API_KEY` 调用。
-- 采用你导出的报警仲裁工作流契约：`detection_record`（JSON 字符串）、`condition`（Object）、`case_id`、`shape_type`、`defect_desc`、`query`。
-- 产品类别不会写死。点击「读取类别」实时调用 MCP 的 `list_categories`。
-- 本网页与原 AnomalyDINO 服务器分离，不改动原服务器模型和检测逻辑。''')
-            categories_status = gr.Markdown('尚未请求类别列表。')
-            categories_raw = gr.JSON(label='类别接口原始返回', value={})
-        refresh.click(fn=refresh_categories, outputs=[category, categories_status, categories_raw])
-        image.change(fn=lambda x: x, inputs=[image], outputs=[original], queue=False)
-        run.click(fn=process, inputs=[image, category, case_id, desc, access_code, use_arbitration],
-                  outputs=[heatmap, mask, detected_category, score, verdict,
-                           report, detection_json, diagnostic_json, status])
-    demo.queue(default_concurrency_limit=1, max_size=12)
-    return demo
+
+        current_cache = gr.State({})
+        image.change(
+            fn=reset_on_image_change, inputs=[image],
+            outputs=[original, recognized, current_cache, category,
+                     heatmap, mask, detected, score, verdict, report, status],
+            queue=False,
+        )
+        recognize.click(
+            fn=recognize_image, inputs=[image, access_code, current_cache],
+            outputs=[recognized, category, current_cache, status],
+        )
+        start.click(
+            fn=run_detection, inputs=[image, category, access_code, current_cache],
+            outputs=[heatmap, mask, detected, score, verdict, report, status,
+                     current_cache, recognized],
+        )
+    page.queue(default_concurrency_limit=1, max_size=12)
+    return page
 
 
-demo = create_demo()
+demo = build_app()
 
 if __name__ == '__main__':
-    demo.launch(server_name='0.0.0.0', server_port=int(os.environ.get('PORT', os.environ.get('GRADIO_SERVER_PORT', '7860'))), theme=gr.themes.Soft(primary_hue='teal', neutral_hue='slate'), css=THEME_CSS)
+    demo.launch(server_name='0.0.0.0',
+                server_port=int(os.getenv('PORT', os.getenv('GRADIO_SERVER_PORT', '7860'))),
+                ssr_mode=False,
+                theme=gr.themes.Soft(primary_hue='teal', neutral_hue='slate'),
+                css=STYLE)
