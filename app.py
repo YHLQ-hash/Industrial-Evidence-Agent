@@ -200,9 +200,9 @@ def run_detection(filepath, category, access_code, cache, progress=gr.Progress()
     progress(0.50, desc='生成检测结论')
 
     if (not summary['is_anomaly'] and summary['score'] is not None
-            and summary['score'] < 0.4):
+            and summary['score'] < 0.3):
         report = (f'### 检测正常\n\n异常分数：**{score}**。'
-                  '检测结果低于正常快速分流阈值 0.4，本次无需进入完整仲裁。')
+                  '检测结果低于正常快速分流阈值 0.3，本次无需进入完整仲裁。')
         yield (heatmap, mask, category_name, score, '检测正常', report,
                status, state, name_field)
         return
