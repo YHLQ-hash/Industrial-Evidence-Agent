@@ -5,7 +5,9 @@ No model outputs, labels, heatmaps or arbitration results are fabricated.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import os
 import re
 from pathlib import Path
@@ -34,6 +36,7 @@ STYLE = """
                  padding:16px 19px;min-height:290px;}
 #detect-btn {font-weight:700!important;}
 #visual-evidence img {object-fit:contain!important;}
+#original-preview img {max-width:100%;max-height:258px;object-fit:contain;display:block;margin:0 auto;}
 #small-note {color:var(--body-text-color-subdued);font-size:12px;}
 footer {display:none!important;}
 """
@@ -66,19 +69,36 @@ def _fingerprint(filepath: str) -> str:
     return h.hexdigest()
 
 
-def image_preview(filepath: str | None) -> Image.Image | None:
-    """A PIL image, not a temporary filepath, fixes broken output in Render."""
+def image_preview_html(filepath: str | None) -> str:
+    """Show uploaded source image without using a second Gradio file/cache URL.
+
+    The upload component handles the original file. This independent preview is
+    embedded as a small JPEG data URI, so Render/Gradio never needs to serve
+    an additional temporary picture path. The bytes come only from PIL, not
+    from untrusted user-provided HTML or text.
+    """
     if not filepath:
-        return None
+        return ('<div style="font-weight:600;margin:0 0 7px;">原始图片</div>'
+                '<div style="height:258px;display:flex;align-items:center;'
+                'justify-content:center;color:#7a8899;background:#f4f6f8;'
+                'border-radius:9px;">上传图片后显示原图</div>')
     with Image.open(filepath) as raw:
         picture = ImageOps.exif_transpose(raw).convert('RGB')
-        picture.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
-        return picture.copy()
+        picture.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        stream = io.BytesIO()
+        picture.save(stream, format='JPEG', quality=86, optimize=True)
+    encoded = base64.b64encode(stream.getvalue()).decode('ascii')
+    return ('<div style="font-weight:600;margin:0 0 7px;">原始图片</div>'
+            '<div id="original-preview" style="height:258px;display:flex;'
+            'align-items:center;justify-content:center;overflow:hidden;'
+            'background:#f4f6f8;border-radius:9px;">'
+            '<img alt="原始图片" loading="eager" '
+            f'src="data:image/jpeg;base64,{encoded}"></div>')
 
 
 def reset_on_image_change(filepath):
     try:
-        preview = image_preview(filepath)
+        preview = image_preview_html(filepath)
         note = '图片已上传，可以识别类别或直接开始检测。' if preview else '请选择待检测图片。'
         return (preview, '', {}, gr.update(value='自动识别'),
                 None, None, '—', '—', '—', '上传图片后开始检测。', note)
@@ -241,7 +261,7 @@ def build_app():
 
         gr.Markdown('### 03 / 图像可视化')
         with gr.Row(elem_id='visual-evidence'):
-            original = gr.Image(label='原始图片', interactive=False, height=260)
+            original = gr.HTML(value=image_preview_html(None), elem_id='original-image')
             heatmap = gr.Image(label='异常热力图', interactive=False, height=260)
             mask = gr.Image(label='异常掩码', interactive=False, height=260)
 
