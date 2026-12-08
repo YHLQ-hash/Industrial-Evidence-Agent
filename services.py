@@ -57,8 +57,23 @@ def _parse_sse(raw: str) -> list[Any]:
 
 
 def _http_payload(response: requests.Response) -> list[Any]:
+    """Decode MCP and AgentArts JSON/SSE bodies as UTF-8, not HTTP's Latin-1 fallback.
+
+    ``requests.Response.text`` may decode ``text/event-stream`` without an
+    explicit charset as ISO-8859-1.  That silently turns Chinese fields such
+    as ``location_summary`` into mojibake, which then contaminates AgentArts
+    evidence and its final Chinese report. SSE and JSON use UTF-8.
+    """
     ct = response.headers.get('content-type', '').lower()
-    body = response.text
+    raw = response.content
+    if isinstance(raw, bytes):
+        try:
+            body = raw.decode('utf-8-sig')
+        except UnicodeDecodeError as exc:
+            raise IntegrationError('外部服务返回的 JSON/SSE 不是有效 UTF-8，无法可靠解析中文内容。') from exc
+    else:
+        # Compatibility with test doubles that expose ``text`` but not bytes.
+        body = response.text
     if 'text/event-stream' in ct or body.lstrip().startswith(('event:', 'data:')):
         return _parse_sse(body)
     obj = _json_or_text(body)
